@@ -542,6 +542,9 @@ declare class OneloAuth {
     /** Told when a hosted flow this class presented ended in a purchase or a
      *  plan switch (#659). Set by `Onelo` to its plan-change refresher. */
     private onPlanChange;
+    /** #1339: the success page's return code, taken off the URL on the first
+     *  tick and spent by the one exchange that reads it. */
+    private pendingReturnCode;
     setPlanChangeHandler(fn: ((change: PlanChange) => void) | null): void;
     private storage;
     private apiUrl;
@@ -958,6 +961,21 @@ declare class OneloAuth {
      * the in-frame store uses.
      */
     private completeStoreReturn;
+    /** #1339 (ADR-0046 §6): take `onelo_return_code` off the address bar before
+     *  anything else on the page runs, keep it for the exchange, cover the page.
+     *  The code is a credential in the URL. */
+    private takeReturnCode;
+    /**
+     * A success page sent the buyer back to this page with a one-time return
+     * code (#1339, ADR-0046). No PKCE verifier exists for it (the purchase may
+     * have started from a link, /buy or a waitlist invite); the backend binds
+     * the code to this App and the return address's origin instead. Exchange,
+     * sign in, report the purchase. A refused code leaves the visitor signed
+     * out, uncovered and on this page: no retry, no redirect.
+     *
+     * An existing session wins (ADR-0046 §4): nothing is exchanged.
+     */
+    private completeReturnCode;
     /**
      * A paired magic link (#535) arrived on this page, UNSPENT.
      *
@@ -1007,6 +1025,9 @@ interface UpgradeHint {
     requiredPlan: string;
     currentStatus: FeatureStatus;
 }
+/** Plan Limits of the user's plan: named whole numbers (e.g. `projects: 50`)
+ *  the backend sends next to `features` in every snapshot (#1366). */
+type PlanLimits = Record<string, number>;
 declare class FeatureState {
     readonly name: string;
     readonly status: FeatureStatus;
@@ -1065,6 +1086,7 @@ declare class OneloFeatures {
     private readonly publishableKey;
     private readonly featureEnvironment?;
     private cache;
+    private limits;
     private discoveredNames;
     private configVersion;
     private pingDebounce;
@@ -1119,6 +1141,12 @@ declare class OneloFeatures {
     load(userId: string | null, _userIdHash?: string | null): Promise<void>;
     /** Returns names of all features with an active status (enabled, new, or beta). */
     getActiveFeatures(): string[];
+    /** The current user's Plan Limit named `name` (e.g. `getLimit('projects')`),
+     *  or `undefined` when their plan sets none. Updated with every feature
+     *  snapshot, so a plan change from the dashboard shows without refresh(). */
+    getLimit(name: string): number | undefined;
+    /** All Plan Limits of the current user as a copy (`{}` when none). */
+    getLimits(): PlanLimits;
     /** Clear features' own background timer. The shared event stream is owned and
      * torn down by Onelo (see Onelo.destroy → stream.destroy), NOT here — closing
      * it from features would also drop auth's session.revoked subscription. Kept
@@ -1720,4 +1748,4 @@ declare class Onelo {
     destroy(): void;
 }
 
-export { AFFILIATE_STORAGE_KEY, type AuthPresentMode, type BrandTokens, type ExternalTokenGetter, type FeatureReason, FeatureState, type FeatureStatus, type FeedbackOptions, type MonitorContext, type MonitorEventOptions, Onelo, OneloAffiliates, type OneloConfig, OneloConsent, type OneloConsentEnforcement, type OneloConsentRequirement, OneloCustomerPortal, type OneloEntitlement, OneloError, OneloFeatures, OneloFeaturesError, type OneloFeaturesErrorCode, OneloFeedback, OneloForms, OneloMonitor, OneloPaywall, type OneloSession, type OneloUser, OneloWaitlist, type SignUpOptions, type SignupMarketingConsent, type UpgradeHint, type WaitlistConsent, type WaitlistJoinOptions };
+export { AFFILIATE_STORAGE_KEY, type AuthPresentMode, type BrandTokens, type ExternalTokenGetter, type FeatureReason, FeatureState, type FeatureStatus, type FeedbackOptions, type MonitorContext, type MonitorEventOptions, Onelo, OneloAffiliates, type OneloConfig, OneloConsent, type OneloConsentEnforcement, type OneloConsentRequirement, OneloCustomerPortal, type OneloEntitlement, OneloError, OneloFeatures, OneloFeaturesError, type OneloFeaturesErrorCode, OneloFeedback, OneloForms, OneloMonitor, OneloPaywall, type OneloSession, type OneloUser, OneloWaitlist, type PlanLimits, type SignUpOptions, type SignupMarketingConsent, type UpgradeHint, type WaitlistConsent, type WaitlistJoinOptions };

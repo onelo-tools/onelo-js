@@ -5,7 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.86.0] — 2026-11-18
+## [0.88.0] — 2026-11-29
+
+### Added
+
+- Return code from a success page (#1339, ADR-0046): when the app page loads with `?onelo_return_code=<code>`, the SDK takes the code off the address bar (`history.replaceState`, other query parameters and the hash stay) on its first tick, covers the page with "Signing you in…", and after config exchanges the code at `POST /api/sdk/auth/hosted-callback` (`{publishableKey, code}`, no PKCE verifier). On success the buyer is signed in, the cover goes and `onPlanChange({kind:'purchase'})` fires once, so `await onelo.auth.whenReady()` is all the app needs. A refused code leaves the visitor signed out on the same page with the cover gone: one attempt, no retry, no redirect; init logs the error with `console.warn` and `completeFromUrl()` does not send a second exchange. A session already stored in this browser wins: the code is dropped without an exchange. `onelo_store_code` is unchanged.
+
+## [0.87.0-staging] — 2026-11-29
+
+### Added
+
+- Plan Limits (#1366): `onelo.features.getLimit(name)` returns the signed-in user's Plan Limit (e.g. `getLimit('projects')` → `50`) or `undefined` when their plan sets none; `getLimits()` returns all of them as a copy (`{}` when none). New exported type `PlanLimits = Record<string, number>`. The SDK reads `limits` from every feature snapshot (`/resolve`, the stream's `connected` and `features_updated`), so a plan change from the dashboard shows at once, without `refresh()`. A snapshot without `limits` (an older backend) keeps the last known map; `up_to_date` changes nothing; entries that are not finite numbers are skipped. Limits are cleared with the features on a user change, sign-out and `invalidateCache()`, and are saved in the same per-user feature cache, so a cold start shows them before the first snapshot.
+
+## [0.86.0-staging] — 2026-11-18
 
 ### Added
 

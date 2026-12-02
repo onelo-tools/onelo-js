@@ -1,6 +1,6 @@
 {
   "name": "@onelo/js",
-  "version": "0.86.0",
+  "version": "0.88.0",
   "license": "MIT",
   "description": "Onelo Web SDK",
   "main": "./dist/index.js",
@@ -12,7 +12,8 @@
   "scripts": {
     "build": "tsup src/index.ts --format cjs,esm --dts --dts-resolve --clean",
     "dev": "tsup src/index.ts --format cjs,esm --dts --dts-resolve --watch",
-    "test": "vitest run"
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
     "typescript": "^5.7.0",

@@ -1790,7 +1790,7 @@ var AuthModal = _AuthModal;
 var import_core7 = __toESM(require_dist());
 
 // package.json
-var version = "0.86.0";
+var version = "0.88.0";
 
 // src/core/sdk-headers.ts
 var SDK_NAME = "onelo-js";
@@ -1880,6 +1880,9 @@ var _OneloAuth = class _OneloAuth {
     /** Told when a hosted flow this class presented ended in a purchase or a
      *  plan switch (#659). Set by `Onelo` to its plan-change refresher. */
     this.onPlanChange = null;
+    /** #1339: the success page's return code, taken off the URL on the first
+     *  tick and spent by the one exchange that reads it. */
+    this.pendingReturnCode = null;
     this.pkceVerifier = null;
     this.resolvedConfig = null;
     this.heartbeatTimer = null;
@@ -1999,8 +2002,10 @@ var _OneloAuth = class _OneloAuth {
   async initialize() {
     if (typeof window !== "undefined") {
       try {
-        const q = new URL(window.location.href).searchParams;
-        if (q.get("onelo_store_code")) this.coverStoreReturn();
+        const here = new URL(window.location.href);
+        const q = here.searchParams;
+        if (q.get("onelo_return_code")) this.takeReturnCode(here);
+        else if (q.get("onelo_store_code")) this.coverStoreReturn();
         else if (q.get("onelo_code") || q.get("onelo_gate") || q.get("onelo_link")) coverPage(this.brand.current());
       } catch {
       }
@@ -3026,6 +3031,12 @@ var _OneloAuth = class _OneloAuth {
     }
     const linkToken = url.searchParams.get("onelo_link");
     if (linkToken) return this.completePairedLink(url, linkToken);
+    if (url.searchParams.get("onelo_return_code")) this.takeReturnCode(url);
+    const returnCode = this.pendingReturnCode;
+    if (returnCode) {
+      this.pendingReturnCode = null;
+      return this.completeReturnCode(returnCode);
+    }
     const storeCode = url.searchParams.get("onelo_store_code");
     if (storeCode) return this.completeStoreReturn(url, storeCode);
     const code = url.searchParams.get("onelo_code");
@@ -3092,6 +3103,52 @@ var _OneloAuth = class _OneloAuth {
     removeCover();
     this.onPlanChange?.({ kind: "purchase" });
     return session;
+  }
+  /** #1339 (ADR-0046 §6): take `onelo_return_code` off the address bar before
+   *  anything else on the page runs, keep it for the exchange, cover the page.
+   *  The code is a credential in the URL. */
+  takeReturnCode(url) {
+    const code = url.searchParams.get("onelo_return_code");
+    url.searchParams.delete("onelo_return_code");
+    try {
+      window.history.replaceState(window.history.state, "", url.toString());
+    } catch {
+    }
+    if (!code) return;
+    this.pendingReturnCode = code;
+    coverPage(this.brand.current());
+  }
+  /**
+   * A success page sent the buyer back to this page with a one-time return
+   * code (#1339, ADR-0046). No PKCE verifier exists for it (the purchase may
+   * have started from a link, /buy or a waitlist invite); the backend binds
+   * the code to this App and the return address's origin instead. Exchange,
+   * sign in, report the purchase. A refused code leaves the visitor signed
+   * out, uncovered and on this page: no retry, no redirect.
+   *
+   * An existing session wins (ADR-0046 §4): nothing is exchanged.
+   */
+  async completeReturnCode(code) {
+    try {
+      if (await this._storedSession()) {
+        removeCover();
+        return null;
+      }
+      const { status, json } = await (0, import_core9.httpPost)(
+        `${this.apiUrl}/api/sdk/auth/hosted-callback`,
+        { publishableKey: this.publishableKey, code },
+        { ...SDK_HEADERS }
+      );
+      if (status !== 200) throw import_core11.OneloError.server(`Return sign-in failed: HTTP ${status}`);
+      const session = (0, import_core10.mapSession)(json);
+      await this.saveSession(session);
+      removeCover();
+      this.onPlanChange?.({ kind: "purchase" });
+      return session;
+    } catch (err) {
+      removeCover();
+      throw err;
+    }
   }
   /**
    * A paired magic link (#535) arrived on this page, UNSPENT.
@@ -3360,6 +3417,17 @@ function wireToEntry(w) {
     upgradeCta: w.upgrade_cta ?? false
   };
 }
+function parseLimits(raw) {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return void 0;
+  const limits = /* @__PURE__ */ Object.create(null);
+  for (const [name, value] of Object.entries(raw)) {
+    if (typeof value === "number" && Number.isFinite(value)) limits[name] = value;
+  }
+  return limits;
+}
+function emptyLimits() {
+  return /* @__PURE__ */ Object.create(null);
+}
 var FeatureState = class {
   constructor(name, status, reason, requiredPlan, requiredPlanLabel, upgradeCta = false) {
     this.name = name;
@@ -3458,6 +3526,9 @@ function resolveInstanceId() {
 var OneloFeatures = class {
   constructor(apiUrl, publishableKey, monitor, options) {
     this.cache = /* @__PURE__ */ new Map();
+    // Plan Limits of the current identity, replaced by every snapshot that
+    // carries a `limits` object (#1366).
+    this.limits = emptyLimits();
     this.discoveredNames = /* @__PURE__ */ new Set();
     this.configVersion = 0;
     this.pingDebounce = null;
@@ -3546,7 +3617,7 @@ var OneloFeatures = class {
       const features = data["features"];
       if (features) {
         const v = typeof data["config_version"] === "number" ? data["config_version"] : this.configVersion;
-        this._applySnapshot(v, features, this.loadGeneration, this.currentUserId);
+        this._applySnapshot(v, features, this.loadGeneration, this.currentUserId, data["limits"]);
         this._signalFirstEvent(this.loadGeneration, this.currentUserId);
       }
     };
@@ -3617,6 +3688,16 @@ var OneloFeatures = class {
     }
     return active;
   }
+  /** The current user's Plan Limit named `name` (e.g. `getLimit('projects')`),
+   *  or `undefined` when their plan sets none. Updated with every feature
+   *  snapshot, so a plan change from the dashboard shows without refresh(). */
+  getLimit(name) {
+    return Object.prototype.hasOwnProperty.call(this.limits, name) ? this.limits[name] : void 0;
+  }
+  /** All Plan Limits of the current user as a copy (`{}` when none). */
+  getLimits() {
+    return { ...this.limits };
+  }
   /** Clear features' own background timer. The shared event stream is owned and
    * torn down by Onelo (see Onelo.destroy → stream.destroy), NOT here — closing
    * it from features would also drop auth's session.revoked subscription. Kept
@@ -3633,6 +3714,7 @@ var OneloFeatures = class {
    * and the cache would only refill on the next admin Deploy. */
   invalidateCache() {
     this.cache.clear();
+    this.limits = emptyLimits();
     this.configVersion = 0;
     this.confirmedVersion = 0;
     this.snapshotConfirmed = false;
@@ -3796,7 +3878,8 @@ var OneloFeatures = class {
           typeof j["config_version"] === "number" ? j["config_version"] : this.configVersion,
           features,
           generation,
-          userId
+          userId,
+          j["limits"]
         );
       }
       this._maybeWarnAnonymous(j);
@@ -3838,6 +3921,7 @@ If your app is intentionally anonymous, pass suppressIdentifyWarning: true in On
   }
   _loadCache(userId) {
     this.cache.clear();
+    this.limits = emptyLimits();
     this.configVersion = 0;
     this.confirmedVersion = 0;
     if (typeof localStorage === "undefined") return;
@@ -3847,6 +3931,7 @@ If your app is intentionally anonymous, pass suppressIdentifyWarning: true in On
       const parsed = JSON.parse(raw);
       if (typeof parsed.configVersion !== "number" || !parsed.features) return;
       this.configVersion = parsed.configVersion;
+      this.limits = parseLimits(parsed.limits) ?? emptyLimits();
       for (const [name, cached] of Object.entries(parsed.features)) {
         if (typeof cached === "string") {
           this.cache.set(name, { status: normalizeStatus(cached), upgradeCta: false });
@@ -3868,12 +3953,12 @@ If your app is intentionally anonymous, pass suppressIdentifyWarning: true in On
     try {
       const features = {};
       for (const [name, entry] of this.cache) features[name] = entry;
-      const snapshot = { configVersion: this.configVersion, features };
+      const snapshot = { configVersion: this.configVersion, features, limits: { ...this.limits } };
       localStorage.setItem(this._cacheKey(this.currentUserId), JSON.stringify(snapshot));
     } catch {
     }
   }
-  _applySnapshot(version2, features, generation = this.loadGeneration, userId = this.currentUserId) {
+  _applySnapshot(version2, features, generation = this.loadGeneration, userId = this.currentUserId, limits) {
     const directSnapshot = arguments.length < 3;
     if (!directSnapshot && (!this.identityLoaded || generation !== this.loadGeneration || userId !== this.currentUserId)) return;
     this.configVersion = version2;
@@ -3883,6 +3968,8 @@ If your app is intentionally anonymous, pass suppressIdentifyWarning: true in On
     for (const [name, wire] of Object.entries(features)) {
       this.cache.set(name, wireToEntry(wire));
     }
+    const parsedLimits = parseLimits(limits);
+    if (parsedLimits) this.limits = parsedLimits;
     this._writeCache();
     this._emitChange();
   }

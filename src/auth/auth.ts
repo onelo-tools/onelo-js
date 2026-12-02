@@ -96,6 +96,9 @@ export class OneloAuth {
   /** Told when a hosted flow this class presented ended in a purchase or a
    *  plan switch (#659). Set by `Onelo` to its plan-change refresher. */
   private onPlanChange: ((change: PlanChange) => void) | null = null
+  /** #1339: the success page's return code, taken off the URL on the first
+   *  tick and spent by the one exchange that reads it. */
+  private pendingReturnCode: string | null = null
   setPlanChangeHandler(fn: ((change: PlanChange) => void) | null): void {
     this.onPlanChange = fn
   }
@@ -257,8 +260,10 @@ export class OneloAuth {
     // in which it could paint itself.
     if (typeof window !== 'undefined') {
       try {
-        const q = new URL(window.location.href).searchParams
-        if (q.get('onelo_store_code')) this.coverStoreReturn()
+        const here = new URL(window.location.href)
+        const q = here.searchParams
+        if (q.get('onelo_return_code')) this.takeReturnCode(here)
+        else if (q.get('onelo_store_code')) this.coverStoreReturn()
         else if (q.get('onelo_code') || q.get('onelo_gate') || q.get('onelo_link')) coverPage(this.brand.current())
       } catch { /* an unparsable location is not ours to fix */ }
     }
@@ -1696,6 +1701,16 @@ export class OneloAuth {
     const linkToken = url.searchParams.get('onelo_link')
     if (linkToken) return this.completePairedLink(url, linkToken)
 
+    // A success page's return code (#1339). The first tick of `initialize()`
+    // normally took it already; one still in the URL is taken here.
+    if (url.searchParams.get('onelo_return_code')) this.takeReturnCode(url)
+    const returnCode = this.pendingReturnCode
+    if (returnCode) {
+      // Spent the moment it is read: no second exchange, whatever the outcome.
+      this.pendingReturnCode = null
+      return this.completeReturnCode(returnCode)
+    }
+
     const storeCode = url.searchParams.get('onelo_store_code')
     if (storeCode) return this.completeStoreReturn(url, storeCode)
 
@@ -1798,6 +1813,51 @@ export class OneloAuth {
     removeCover()
     this.onPlanChange?.({ kind: 'purchase' })
     return session
+  }
+
+  /** #1339 (ADR-0046 §6): take `onelo_return_code` off the address bar before
+   *  anything else on the page runs, keep it for the exchange, cover the page.
+   *  The code is a credential in the URL. */
+  private takeReturnCode(url: URL): void {
+    const code = url.searchParams.get('onelo_return_code')
+    url.searchParams.delete('onelo_return_code')
+    try { window.history.replaceState(window.history.state, '', url.toString()) } catch { /* non-browser host */ }
+    if (!code) return
+    this.pendingReturnCode = code
+    coverPage(this.brand.current())
+  }
+
+  /**
+   * A success page sent the buyer back to this page with a one-time return
+   * code (#1339, ADR-0046). No PKCE verifier exists for it (the purchase may
+   * have started from a link, /buy or a waitlist invite); the backend binds
+   * the code to this App and the return address's origin instead. Exchange,
+   * sign in, report the purchase. A refused code leaves the visitor signed
+   * out, uncovered and on this page: no retry, no redirect.
+   *
+   * An existing session wins (ADR-0046 §4): nothing is exchanged.
+   */
+  private async completeReturnCode(code: string): Promise<OneloSession | null> {
+    try {
+      if (await this._storedSession()) {
+        removeCover()
+        return null
+      }
+      const { status, json } = await httpPost(
+        `${this.apiUrl}/api/sdk/auth/hosted-callback`,
+        { publishableKey: this.publishableKey, code },
+        { ...SDK_HEADERS },
+      )
+      if (status !== 200) throw OneloError.server(`Return sign-in failed: HTTP ${status}`)
+      const session = mapSession(json as Record<string, unknown>)
+      await this.saveSession(session)
+      removeCover()
+      this.onPlanChange?.({ kind: 'purchase' })
+      return session
+    } catch (err) {
+      removeCover()
+      throw err
+    }
   }
 
   /**

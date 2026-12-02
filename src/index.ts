@@ -1,6 +1,6 @@
 export { Onelo } from './onelo'
 export { OneloFeatures, FeatureState, OneloFeaturesError } from './features/features'
-export type { FeatureStatus, FeatureReason, UpgradeHint, OneloFeaturesErrorCode } from './features/features'
+export type { FeatureStatus, FeatureReason, UpgradeHint, OneloFeaturesErrorCode, PlanLimits } from './features/features'
 export { OneloMonitor } from './monitor/monitor'
 export type { MonitorEventOptions, MonitorContext } from './monitor/monitor'
 export { OneloFeedback } from './feedback/feedback'

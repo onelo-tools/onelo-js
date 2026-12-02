@@ -73,6 +73,27 @@ function wireToEntry(w: FeatureWire): FeatureEntry {
   }
 }
 
+/** Plan Limits of the user's plan: named whole numbers (e.g. `projects: 50`)
+ *  the backend sends next to `features` in every snapshot (#1366). */
+export type PlanLimits = Record<string, number>
+
+/** Reads a wire `limits` value. Not a plain object (missing, null, array,
+ *  number) → `undefined`, so the caller keeps the last known map. Otherwise
+ *  only finite numbers are kept; other entries are skipped silently. The map
+ *  has no prototype, so a limit named `__proto__` stays a plain entry. */
+function parseLimits(raw: unknown): PlanLimits | undefined {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const limits: PlanLimits = Object.create(null) as PlanLimits
+  for (const [name, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof value === 'number' && Number.isFinite(value)) limits[name] = value
+  }
+  return limits
+}
+
+function emptyLimits(): PlanLimits {
+  return Object.create(null) as PlanLimits
+}
+
 export class FeatureState {
   readonly name: string
   readonly status: FeatureStatus
@@ -226,6 +247,8 @@ export interface OneloFeaturesOptions {
 interface CachedSnapshot {
   configVersion: number
   features: Record<string, FeatureEntry | string>
+  /** Plan Limits (#1366); absent in caches written by older SDKs. */
+  limits?: unknown
 }
 
 export class OneloFeatures {
@@ -233,6 +256,9 @@ export class OneloFeatures {
   private readonly publishableKey: string
   private readonly featureEnvironment?: string
   private cache: Map<string, FeatureEntry> = new Map()
+  // Plan Limits of the current identity, replaced by every snapshot that
+  // carries a `limits` object (#1366).
+  private limits: PlanLimits = emptyLimits()
   private discoveredNames: Set<string> = new Set()
   private configVersion = 0
   private pingDebounce: ReturnType<typeof setTimeout> | null = null
@@ -336,7 +362,7 @@ export class OneloFeatures {
       const features = data['features'] as Record<string, FeatureWire> | undefined
       if (features) {
         const v = typeof data['config_version'] === 'number' ? (data['config_version'] as number) : this.configVersion
-        this._applySnapshot(v, features, this.loadGeneration, this.currentUserId)
+        this._applySnapshot(v, features, this.loadGeneration, this.currentUserId, data['limits'])
         this._signalFirstEvent(this.loadGeneration, this.currentUserId)
       }
     }
@@ -433,6 +459,18 @@ export class OneloFeatures {
     return active
   }
 
+  /** The current user's Plan Limit named `name` (e.g. `getLimit('projects')`),
+   *  or `undefined` when their plan sets none. Updated with every feature
+   *  snapshot, so a plan change from the dashboard shows without refresh(). */
+  getLimit(name: string): number | undefined {
+    return Object.prototype.hasOwnProperty.call(this.limits, name) ? this.limits[name] : undefined
+  }
+
+  /** All Plan Limits of the current user as a copy (`{}` when none). */
+  getLimits(): PlanLimits {
+    return { ...this.limits }
+  }
+
   /** Clear features' own background timer. The shared event stream is owned and
    * torn down by Onelo (see Onelo.destroy → stream.destroy), NOT here — closing
    * it from features would also drop auth's session.revoked subscription. Kept
@@ -450,6 +488,7 @@ export class OneloFeatures {
    * and the cache would only refill on the next admin Deploy. */
   invalidateCache(): void {
     this.cache.clear()
+    this.limits = emptyLimits()
     this.configVersion = 0
     this.confirmedVersion = 0
     this.snapshotConfirmed = false
@@ -640,6 +679,7 @@ export class OneloFeatures {
           features,
           generation,
           userId,
+          j['limits'],
         )
       }
       this._maybeWarnAnonymous(j)
@@ -693,6 +733,7 @@ export class OneloFeatures {
 
   private _loadCache(userId: string | null): void {
     this.cache.clear()
+    this.limits = emptyLimits()
     this.configVersion = 0
     this.confirmedVersion = 0
     if (typeof localStorage === 'undefined') return
@@ -702,6 +743,7 @@ export class OneloFeatures {
       const parsed = JSON.parse(raw) as CachedSnapshot
       if (typeof parsed.configVersion !== 'number' || !parsed.features) return
       this.configVersion = parsed.configVersion
+      this.limits = parseLimits(parsed.limits) ?? emptyLimits()
       for (const [name, cached] of Object.entries(parsed.features)) {
         // v1 back-compat: an old cache stored a bare status string.
         if (typeof cached === 'string') {
@@ -726,7 +768,7 @@ export class OneloFeatures {
     try {
       const features: Record<string, FeatureEntry> = {}
       for (const [name, entry] of this.cache) features[name] = entry
-      const snapshot: CachedSnapshot = { configVersion: this.configVersion, features }
+      const snapshot: CachedSnapshot = { configVersion: this.configVersion, features, limits: { ...this.limits } }
       localStorage.setItem(this._cacheKey(this.currentUserId), JSON.stringify(snapshot))
     } catch {
       // localStorage quota / private mode — ignore
@@ -738,6 +780,7 @@ export class OneloFeatures {
     features: Record<string, FeatureWire>,
     generation = this.loadGeneration,
     userId = this.currentUserId,
+    limits?: unknown,
   ): void {
     // Existing internal callers always pass the generation and identity. The
     // two-argument form remains a useful test seam for parsing a wire snapshot
@@ -751,6 +794,9 @@ export class OneloFeatures {
     for (const [name, wire] of Object.entries(features)) {
       this.cache.set(name, wireToEntry(wire))
     }
+    // A snapshot without a `limits` object (older backend) keeps the last map.
+    const parsedLimits = parseLimits(limits)
+    if (parsedLimits) this.limits = parsedLimits
     this._writeCache()
     this._emitChange()
   }
