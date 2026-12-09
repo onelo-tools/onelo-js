@@ -8,6 +8,7 @@ import { coverPage, removeCover, showHandedOverNotice } from '../core/handed-ove
 import { forgetStoreReturnLook, recallStoreReturnLook, signingInText } from '../core/store-return-look'
 import { OneloEventStream } from '../core/event-stream'
 import { isUserRevokedRefusal } from '../core/user-revoked'
+import { isStandaloneDisplay } from '../core/display-mode'
 import { AuthModal, MINIMAL_AUTH_SKELETON_SHAPE, isExpiredAuthError, type AuthPresentMode, type AuthSkeletonShape } from './auth-modal'
 import type { PlanChange } from '../core/plan-change'
 import {
@@ -45,6 +46,36 @@ import {
 // Lives in auth-modal.ts (the popup has to outlive an expiry, #625); re-exported
 // here so callers and tests keep importing it from the auth module.
 export { isExpiredAuthError }
+
+/** #1580: where a redirect sign-in keeps its PKCE verifier between leaving for
+ *  the provider and coming back. Its own slot, never the magic-link one: the
+ *  two flows overwrite and delete their verifiers on different schedules. */
+const REDIRECT_SIGN_IN_VERIFIER = 'onelo_redirect_sign_in_verifier'
+
+/** One-time parameters Onelo puts on a page's address. None of them may travel
+ *  into a `return_url`: the page that comes back would act on a spent code. */
+const ONE_TIME_PARAMS = [
+  'onelo_code',
+  'onelo_store_code',
+  'onelo_gate',
+  'onelo_link',
+  'onelo_return_code',
+  'onelo_auth_code',
+  'onelo_auth_error',
+] as const
+
+/** `url` with `name=value` set; unchanged when there is no value or the URL
+ *  does not parse (not ours to rewrite). */
+function withQueryParam(url: string, name: string, value: string | null): string {
+  if (!value) return url
+  try {
+    const u = new URL(url)
+    u.searchParams.set(name, value)
+    return u.toString()
+  } catch {
+    return url
+  }
+}
 
 /**
  * Does closing THIS surface have to sign the user out?
@@ -99,6 +130,12 @@ export class OneloAuth {
   /** #1339: the success page's return code, taken off the URL on the first
    *  tick and spent by the one exchange that reads it. */
   private pendingReturnCode: string | null = null
+  /** #1580: a redirect sign-in's `onelo_auth_code`, taken off the URL on the
+   *  first tick and spent by the one exchange that reads it. */
+  private pendingAuthCode: string | null = null
+  /** #1580: a refused redirect sign-in's `onelo_auth_error`, shown once by the
+   *  next hosted sign-in page this SDK opens. */
+  private pendingOAuthError: string | null = null
   setPlanChangeHandler(fn: ((change: PlanChange) => void) | null): void {
     this.onPlanChange = fn
   }
@@ -263,6 +300,7 @@ export class OneloAuth {
         const here = new URL(window.location.href)
         const q = here.searchParams
         if (q.get('onelo_return_code')) this.takeReturnCode(here)
+        else if (q.get('onelo_auth_code') || q.get('onelo_auth_error')) this.takeAuthReturn(here)
         else if (q.get('onelo_store_code')) this.coverStoreReturn()
         else if (q.get('onelo_code') || q.get('onelo_gate') || q.get('onelo_link')) coverPage(this.brand.current())
       } catch { /* an unparsable location is not ours to fix */ }
@@ -377,6 +415,12 @@ export class OneloAuth {
    *   an iframe — the web equivalent of Swift's WKWebView, never popup-blocked
    *   (requires the app origin in allowed origins; localhost works on a test
    *   key). 'popup' opens a top-level window.
+   *
+   * Redirect sign-in (#1580): the embedded view sends this page as
+   * `return_url`, so social sign-in takes the page's own window to the provider
+   * and back (`onelo_auth_code`, completed by `init`). An installed PWA
+   * (standalone display mode) always gets the embedded view, 'popup' included:
+   * a popup there opens outside the app and can never report back.
    */
   async loadAuthView(
     options?: { mode?: AuthPresentMode },
@@ -395,24 +439,41 @@ export class OneloAuth {
     // token was exchanged for, or null when the provider has no user.
     if (this.externalToken) return this.getSession()
 
-    const mode: AuthPresentMode = options?.mode ?? 'embedded'
+    // #1580: an installed PWA presents embedded whatever was asked. The hosted
+    // page sends the app window to the provider only from an iframe; in a
+    // standalone window a popup opens outside the app and cannot report back.
+    const mode: AuthPresentMode = isStandaloneDisplay() ? 'embedded' : (options?.mode ?? 'embedded')
 
     if (this.waitlistMode && this.sdkRedirectUrl) {
       window.open(this.sdkRedirectUrl, '_blank')
       return null
     }
 
+    // #1580: a refused redirect sign-in came back here. Its verifier is spent;
+    // drop it before this flow keeps its own.
+    if (this.pendingOAuthError) await this.forgetRedirectVerifier()
+
+    // #1580: the embedded view asks for redirect sign-in by sending this page as
+    // `return_url`, but only when the verifier is durably kept first — the page
+    // that comes back is a new page load and can finish only by holding it.
+    let returnUrl = mode === 'embedded' ? this.redirectReturnUrl() : null
+    if (returnUrl && !(this.pkceVerifier && await this.persistRedirectVerifier(this.pkceVerifier))) {
+      returnUrl = null
+    }
+
     // Ask the backend for the single next step, sending our current session so
     // it can decide authorized vs sign-in vs store. This REPLACES the SDK-side
     // paywall gate — the decision now lives once, in /api/sdk/flow/init.
     const existing = await this.getSession()
-    const decision = await this.resolveFlow(existing?.accessToken ?? null)
+    const decision = await this.resolveFlow(existing?.accessToken ?? null, returnUrl)
 
     // Record what the backend chose BEFORE presenting, so it is readable even if
     // the user closes the surface and we resolve with null.
     this.lastPresentedSurface = decision.action === 'present' ? (decision.surface || null) : null
 
     if (decision.action === 'authorized') {
+      // Nothing opens, so nothing comes back for the kept verifier to finish.
+      if (returnUrl) await this.forgetRedirectVerifier()
       // Backend confirmed access via a LIVE entitlement check. Sync our cached
       // entitlement so hasActiveAccess() agrees, then return the session.
       if (this.paywallEnabled) await this.revalidateEntitlement().catch(() => {})
@@ -433,8 +494,12 @@ export class OneloAuth {
 
     // present → open the hosted flow; it chains to the store itself when needed,
     // so we wait for exactly ONE final code and exchange it.
+    // #1580: a refused redirect sign-in's code, shown once by this page.
+    const oauthError = this.pendingOAuthError
+    this.pendingOAuthError = null
+    const hostedUrl = withQueryParam(this.withReturnTo(decision.url), 'oauth_error', oauthError)
     const modal = new AuthModal(this.brand, () => this.authSkeletonShape())
-    const result = await modal.open(this.withReturnTo(decision.url), mode, {
+    const result = await modal.open(hostedUrl, mode, {
       watchCrossTabSession: true,
       renewPortal: this.renewPortal ?? undefined,
     })
@@ -587,6 +652,7 @@ export class OneloAuth {
    */
   private async resolveFlow(
     accessToken: string | null,
+    returnUrl: string | null = null,
   ): Promise<{ action: 'authorized' } | { action: 'present'; surface: string; url: string }> {
     const headers: Record<string, string> = { ...SDK_HEADERS }
     // Same Bearer pattern the SDK already uses for GET /api/sdk/auth/user
@@ -598,7 +664,11 @@ export class OneloAuth {
     // only this tab can exchange it, which is what lets a link opened on another
     // device sign THIS tab in without giving that device anything.
     const challenge = this.pkceVerifier ? await generateCodeChallenge(this.pkceVerifier) : null
-    const challengeParam = challenge ? `&code_challenge=${encodeURIComponent(challenge)}` : ''
+    // #1580: the backend binds `return_url` only to a flow with a challenge
+    // (and only for one of the App's allowed origins), so it travels with one.
+    const challengeParam = challenge
+      ? `&code_challenge=${encodeURIComponent(challenge)}${returnUrl ? `&return_url=${encodeURIComponent(returnUrl)}` : ''}`
+      : ''
     // #1039: the App's language (#1079), else the browser's; the backend picks
     // the sign-in page's Page Language within the App Languages.
     const { status, json } = await httpGet(
@@ -1711,6 +1781,19 @@ export class OneloAuth {
       return this.completeReturnCode(returnCode)
     }
 
+    // A redirect sign-in's return (#1580), normally taken on the first tick.
+    if (url.searchParams.get('onelo_auth_code') || url.searchParams.get('onelo_auth_error')) {
+      this.takeAuthReturn(url)
+    }
+    const authCode = this.pendingAuthCode
+    if (authCode) {
+      // Spent the moment it is read: no second exchange, whatever the outcome.
+      this.pendingAuthCode = null
+      return this.completeAuthReturn(authCode)
+    }
+    // A refused one: its verifier will never be used.
+    if (this.pendingOAuthError) await this.forgetRedirectVerifier()
+
     const storeCode = url.searchParams.get('onelo_store_code')
     if (storeCode) return this.completeStoreReturn(url, storeCode)
 
@@ -1825,6 +1908,83 @@ export class OneloAuth {
     if (!code) return
     this.pendingReturnCode = code
     coverPage(this.brand.current())
+  }
+
+  /** #1580: take `onelo_auth_code` / `onelo_auth_error` off the address bar
+   *  before anything else on the page runs, as `takeReturnCode` does. A code is
+   *  kept for the exchange and the page covered; an error is kept for the next
+   *  hosted sign-in page. */
+  private takeAuthReturn(url: URL): void {
+    const code = url.searchParams.get('onelo_auth_code')
+    const error = url.searchParams.get('onelo_auth_error')
+    url.searchParams.delete('onelo_auth_code')
+    url.searchParams.delete('onelo_auth_error')
+    try { window.history.replaceState(window.history.state, '', url.toString()) } catch { /* non-browser host */ }
+    if (code) {
+      this.pendingAuthCode = code
+      coverPage(this.brand.current())
+    } else if (error) {
+      this.pendingOAuthError = error
+    }
+  }
+
+  /**
+   * The provider sent this page back with a redirect sign-in's one-time code
+   * (#1580). The flow was started by an earlier load of this page, so the
+   * verifier it was bound to comes from durable storage, never from this load's
+   * `pkceVerifier`. Exchange, sign in, announce. The verifier is deleted
+   * whatever happens; a refused code leaves the visitor signed out, uncovered
+   * and on this page, with a warning, and the SDK carries on.
+   */
+  private async completeAuthReturn(code: string): Promise<OneloSession | null> {
+    try {
+      const verifier = await this.storage.get(REDIRECT_SIGN_IN_VERIFIER)
+      await this.forgetRedirectVerifier()
+      if (!verifier) throw OneloError.server('Redirect sign-in failed: no verifier was kept for this flow')
+      const { status, json } = await httpPost(
+        `${this.apiUrl}/api/sdk/auth/hosted-callback`,
+        { publishableKey: this.publishableKey, code, code_verifier: verifier },
+        { ...SDK_HEADERS },
+      )
+      if (status !== 200) throw OneloError.server(`Redirect sign-in failed: HTTP ${status}`)
+      const session = mapSession(json as Record<string, unknown>)
+      await this.saveSession(session, { announce: true })
+      removeCover()
+      return session
+    } catch (err) {
+      removeCover()
+      console.warn('[Onelo] redirect sign-in could not be completed:', err)
+      return null
+    }
+  }
+
+  /** The page a redirect sign-in comes back to: this one, without any Onelo
+   *  one-time parameter. Null outside a browser. */
+  private redirectReturnUrl(): string | null {
+    if (typeof window === 'undefined') return null
+    try {
+      const here = new URL(window.location.href)
+      for (const name of ONE_TIME_PARAMS) here.searchParams.delete(name)
+      return here.toString()
+    } catch {
+      return null
+    }
+  }
+
+  /** Keep a redirect sign-in's verifier for the page that comes back. False
+   *  when it did not reach durable storage (see `persistMagicLinkVerifier`). */
+  private async persistRedirectVerifier(verifier: string): Promise<boolean> {
+    try {
+      await this.storage.set(REDIRECT_SIGN_IN_VERIFIER, verifier)
+      return typeof localStorage !== 'undefined'
+        && localStorage.getItem(REDIRECT_SIGN_IN_VERIFIER) === verifier
+    } catch {
+      return false
+    }
+  }
+
+  private async forgetRedirectVerifier(): Promise<void> {
+    try { await this.storage.delete(REDIRECT_SIGN_IN_VERIFIER) } catch { /* best effort */ }
   }
 
   /**

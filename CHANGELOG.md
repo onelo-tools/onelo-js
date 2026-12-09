@@ -5,7 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.88.0] — 2026-11-29
+## [0.89.0] — 2026-12-08
+
+### Added
+
+- Sign-in by redirect and return (#1580, #1577): social sign-in (Google, GitHub, Apple) works without a popup, so it completes in installed PWAs and other windows where a popup cannot report back. `loadAuthView()` in `embedded` mode sends the current page (without Onelo's one-time `onelo_*` parameters, other query parameters and the hash kept) as `return_url` to `/api/sdk/flow/init`, together with the flow's PKCE challenge, and keeps that flow's verifier in `localStorage` (`onelo_redirect_sign_in_verifier`, separate from the magic-link verifier) before the sign-in page opens. The hosted page then sends the app page's own window to the provider; the provider comes back to the same page, which **reloads**, with `?onelo_auth_code=<code>`. On its first tick the SDK takes the code off the address bar (`history.replaceState`), covers the page with "Signing you in…", and after config exchanges it at `POST /api/sdk/auth/hosted-callback` with the kept verifier. The verifier is deleted whatever the outcome; on success the session is saved and announced, so `onAuthStateChange`, `auth.getSession()` and `loadAuthView()` report it, and a reload does not exchange again. A refused exchange (or no kept verifier) leaves the user signed out and uncovered, logs a `console.warn`, and `init`/`whenReady()` still resolves. A refused sign-in comes back as `?onelo_auth_error=<code>`: the SDK strips it the same way and the next `loadAuthView()` opens the sign-in page with `oauth_error=<code>`, once, so the form shows the message (e.g. no account).
+- The page must be on one of the App's allowed origins: otherwise the backend ignores `return_url` and social sign-in keeps the popup. When `localStorage` is unavailable the SDK does not send `return_url` either.
+
+### Changed
+
+- In an installed PWA (`matchMedia('(display-mode: standalone)')`, or iOS `navigator.standalone`) `loadAuthView({ mode: 'popup' })` presents the sign-in page embedded, with `return_url`: a popup opened there leaves the app and can never report back. In a normal browser tab `popup` mode is unchanged and sends no `return_url`.
+
+## [0.88.0-staging] — 2026-11-29
 
 ### Added
 

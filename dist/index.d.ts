@@ -545,6 +545,12 @@ declare class OneloAuth {
     /** #1339: the success page's return code, taken off the URL on the first
      *  tick and spent by the one exchange that reads it. */
     private pendingReturnCode;
+    /** #1580: a redirect sign-in's `onelo_auth_code`, taken off the URL on the
+     *  first tick and spent by the one exchange that reads it. */
+    private pendingAuthCode;
+    /** #1580: a refused redirect sign-in's `onelo_auth_error`, shown once by the
+     *  next hosted sign-in page this SDK opens. */
+    private pendingOAuthError;
     setPlanChangeHandler(fn: ((change: PlanChange) => void) | null): void;
     private storage;
     private apiUrl;
@@ -676,6 +682,12 @@ declare class OneloAuth {
      *   an iframe — the web equivalent of Swift's WKWebView, never popup-blocked
      *   (requires the app origin in allowed origins; localhost works on a test
      *   key). 'popup' opens a top-level window.
+     *
+     * Redirect sign-in (#1580): the embedded view sends this page as
+     * `return_url`, so social sign-in takes the page's own window to the provider
+     * and back (`onelo_auth_code`, completed by `init`). An installed PWA
+     * (standalone display mode) always gets the embedded view, 'popup' included:
+     * a popup there opens outside the app and can never report back.
      */
     loadAuthView(options?: {
         mode?: AuthPresentMode;
@@ -965,6 +977,27 @@ declare class OneloAuth {
      *  anything else on the page runs, keep it for the exchange, cover the page.
      *  The code is a credential in the URL. */
     private takeReturnCode;
+    /** #1580: take `onelo_auth_code` / `onelo_auth_error` off the address bar
+     *  before anything else on the page runs, as `takeReturnCode` does. A code is
+     *  kept for the exchange and the page covered; an error is kept for the next
+     *  hosted sign-in page. */
+    private takeAuthReturn;
+    /**
+     * The provider sent this page back with a redirect sign-in's one-time code
+     * (#1580). The flow was started by an earlier load of this page, so the
+     * verifier it was bound to comes from durable storage, never from this load's
+     * `pkceVerifier`. Exchange, sign in, announce. The verifier is deleted
+     * whatever happens; a refused code leaves the visitor signed out, uncovered
+     * and on this page, with a warning, and the SDK carries on.
+     */
+    private completeAuthReturn;
+    /** The page a redirect sign-in comes back to: this one, without any Onelo
+     *  one-time parameter. Null outside a browser. */
+    private redirectReturnUrl;
+    /** Keep a redirect sign-in's verifier for the page that comes back. False
+     *  when it did not reach durable storage (see `persistMagicLinkVerifier`). */
+    private persistRedirectVerifier;
+    private forgetRedirectVerifier;
     /**
      * A success page sent the buyer back to this page with a one-time return
      * code (#1339, ADR-0046). No PKCE verifier exists for it (the purchase may

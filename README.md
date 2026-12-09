@@ -47,6 +47,14 @@ if (await onelo.auth.isAllowedIn()) {
 await onelo.auth.signOut()
 ```
 
+### Social sign-in by redirect (installed PWAs)
+
+Google, GitHub and Apple refuse to run inside a frame. With the default `embedded` view, `loadAuthView()` sends the current page as `return_url`, and the sign-in page sends **your page's own window** to the provider and back — no popup. This is what makes social sign-in work in an installed PWA (standalone display mode on iPhone, iPad or desktop Chrome), where a popup opens outside the app and can never report back.
+
+- Your page **reloads** on return. `init` finishes the sign-in before `await onelo.auth.whenReady()` resolves, covering the page with "Signing you in…" meanwhile; `onAuthStateChange`, `auth.getSession()` and `loadAuthView()` then report the session. The one-time code is removed from the address bar, and a reload does not use it again.
+- The page must be on one of your App's **allowed origins**. Otherwise Onelo ignores `return_url` and social sign-in falls back to the popup.
+- In an installed PWA, `loadAuthView({ mode: 'popup' })` opens the embedded view with redirect sign-in too. In a normal browser tab, `popup` mode stays available and keeps the popup.
+
 ## Connect an existing sign-in (Supabase, Clerk, Firebase)
 
 Onelo Auth is the default. An app that already signs its users in with Supabase, Clerk or Firebase can connect that sign-in instead: set the app's **Sign-in Mode** to the provider in the Onelo dashboard, then hand the SDK a function that returns the provider's current token.
@@ -185,7 +193,7 @@ Top-level helpers on the instance:
 
 | Method | What it does |
 |---|---|
-| `loadAuthView(options?)` | Opens the hosted flow. `{ mode: 'popup' }` if an embedded iframe doesn't suit your page. |
+| `loadAuthView(options?)` | Opens the hosted flow. Embedded by default, with social sign-in by redirect and return. `{ mode: 'popup' }` if an embedded iframe doesn't suit your page (an installed PWA stays embedded). |
 | `openUpgrade(plan?)` | Sends an active subscriber to the customer portal, everyone else to the store. |
 | `destroy()` | Releases timers, listeners and the live event stream. |
 
